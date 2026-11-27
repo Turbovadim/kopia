@@ -49,6 +49,19 @@ type objectReader struct {
 	currentChunkIndex    int    // Index of current chunk in the seek table
 	currentChunkData     []byte // Current chunk data
 	currentChunkPosition int    // Read position in the current chunk
+
+	nextChunkIndex int                 // Index following the most recently opened chunk, 0 if none
+	readAhead      map[int]*chunkFetch // Chunks being fetched in the background, by seek table index
+}
+
+// readAheadChunks is how many chunks beyond the current one are fetched in the background
+// during a sequential read, bounding the extra memory held by each reader.
+const readAheadChunks = 4
+
+type chunkFetch struct {
+	done chan struct{} // closed when data and err are set
+	data []byte
+	err  error
 }
 
 func (r *objectReader) Read(buffer []byte) (int, error) {
@@ -103,25 +116,70 @@ func (r *objectReader) Read(buffer []byte) (int, error) {
 	return readBytes, nil
 }
 
+// openCurrentChunk loads the current chunk. Once the reader moves from one chunk straight
+// to the next, the following chunks are fetched concurrently, because each fetch can be a
+// round trip to a remote repository. Opening a single chunk or seeking does not read ahead.
 func (r *objectReader) openCurrentChunk() error {
-	st := r.seekTable[r.currentChunkIndex]
+	i := r.currentChunkIndex
+	last := i
+
+	if i > 0 && i == r.nextChunkIndex {
+		last = min(i+readAheadChunks, len(r.seekTable)-1)
+	} else {
+		r.readAhead = map[int]*chunkFetch{}
+	}
+
+	r.nextChunkIndex = i + 1
+
+	for j := i; j <= last; j++ {
+		if r.readAhead[j] == nil {
+			r.readAhead[j] = r.fetchChunk(j)
+		}
+	}
+
+	f := r.readAhead[i]
+	delete(r.readAhead, i)
+
+	<-f.done
+
+	if f.err != nil {
+		return f.err
+	}
+
+	r.currentChunkData = f.data
+	r.currentChunkPosition = 0
+
+	return nil
+}
+
+func (r *objectReader) fetchChunk(index int) *chunkFetch {
+	f := &chunkFetch{done: make(chan struct{})}
+
+	go func() {
+		defer close(f.done)
+
+		f.data, f.err = r.readChunk(index)
+	}()
+
+	return f
+}
+
+func (r *objectReader) readChunk(index int) ([]byte, error) {
+	st := r.seekTable[index]
 
 	rd, err := openAndAssertLength(r.ctx, r.cr, st.Object, st.Length)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer rd.Close() //nolint:errcheck
 
 	b := make([]byte, st.Length)
 	if _, err := io.ReadFull(rd, b); err != nil {
-		return errors.Wrap(err, "error reading chunk")
+		return nil, errors.Wrap(err, "error reading chunk")
 	}
 
-	r.currentChunkData = b
-	r.currentChunkPosition = 0
-
-	return nil
+	return b, nil
 }
 
 func (r *objectReader) closeCurrentChunk() {

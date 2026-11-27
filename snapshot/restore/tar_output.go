@@ -2,8 +2,10 @@ package restore
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"io"
+	"sync"
 
 	"github.com/pkg/errors"
 
@@ -11,15 +13,24 @@ import (
 	"github.com/kopia/kopia/snapshot"
 )
 
+// tarReadAheadSize is how much of each file is read before taking the tar lock.
+// Memory use is bounded by restore parallelism times this value.
+const tarReadAheadSize = 4 << 20
+
 // TarOutput contains the options for outputting a file system tree to a tar or .tar.gz file.
 type TarOutput struct {
-	w  io.Closer
+	w io.Closer
+
+	mu sync.Mutex
+	// +checklocks:mu
 	tf *tar.Writer
 }
 
 // Parallelizable implements restore.Output interface.
+// Entries are written one at a time, but workers read files concurrently, so the
+// order of entries is not deterministic, except that a directory precedes its contents.
 func (o *TarOutput) Parallelizable() bool {
-	return false
+	return true
 }
 
 // BeginDirectory implements restore.Output interface.
@@ -36,6 +47,9 @@ func (o *TarOutput) BeginDirectory(_ context.Context, relativePath string, d fs.
 		Gid:      int(d.Owner().GroupID),
 		Typeflag: tar.TypeDir,
 	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
 
 	if err := o.tf.WriteHeader(h); err != nil {
 		return errors.Wrap(err, "error writing tar header")
@@ -60,6 +74,9 @@ func (o *TarOutput) WriteDirEntry(ctx context.Context, relativePath string, de *
 
 // Close implements restore.Output interface.
 func (o *TarOutput) Close(_ context.Context) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
 	if err := o.tf.Close(); err != nil {
 		return errors.Wrap(err, "error closing tar")
 	}
@@ -76,6 +93,13 @@ func (o *TarOutput) WriteFile(ctx context.Context, relativePath string, f fs.Fil
 	}
 	defer r.Close() //nolint:errcheck
 
+	// Reading is the slow part when the repository is remote, so fetch the beginning of
+	// the file (all of it, for small files) before waiting for our turn to write.
+	head := make([]byte, min(f.Size(), tarReadAheadSize))
+	if _, err := io.ReadFull(r, head); err != nil {
+		return errors.Wrap(err, "error reading file")
+	}
+
 	h := &tar.Header{
 		Name:     relativePath,
 		ModTime:  f.ModTime(),
@@ -86,11 +110,14 @@ func (o *TarOutput) WriteFile(ctx context.Context, relativePath string, f fs.Fil
 		Typeflag: tar.TypeReg,
 	}
 
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
 	if err := o.tf.WriteHeader(h); err != nil {
 		return errors.Wrap(err, "error writing tar header")
 	}
 
-	if _, err := io.Copy(o.tf, r); err != nil {
+	if _, err := io.Copy(o.tf, io.MultiReader(bytes.NewReader(head), r)); err != nil {
 		return errors.Wrap(err, "error copying data to tar")
 	}
 
@@ -101,7 +128,7 @@ func (o *TarOutput) WriteFile(ctx context.Context, relativePath string, f fs.Fil
 //
 //nolint:revive
 func (o *TarOutput) FileExists(ctx context.Context, relativePath string, f fs.File) bool {
-	return false
+	return true
 }
 
 // CreateSymlink implements restore.Output interface.
@@ -121,6 +148,9 @@ func (o *TarOutput) CreateSymlink(ctx context.Context, relativePath string, l fs
 		Linkname: target,
 	}
 
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
 	if err := o.tf.WriteHeader(h); err != nil {
 		return errors.Wrap(err, "error writing tar header")
 	}
@@ -132,12 +162,12 @@ func (o *TarOutput) CreateSymlink(ctx context.Context, relativePath string, l fs
 //
 //nolint:revive
 func (o *TarOutput) SymlinkExists(ctx context.Context, relativePath string, l fs.Symlink) bool {
-	return false
+	return true
 }
 
 // NewTarOutput creates new tar writer output.
 func NewTarOutput(w io.WriteCloser) *TarOutput {
-	return &TarOutput{w, tar.NewWriter(w)}
+	return &TarOutput{w: w, tf: tar.NewWriter(w)}
 }
 
 var _ Output = (*TarOutput)(nil)

@@ -2,8 +2,10 @@ package content
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,9 +25,13 @@ import (
 
 // smallIndexEntryCountThreshold is the threshold to determine whether an
 // index is small. Any index with fewer entries than this threshold
-// will be combined in-memory to reduce the number of segments and speed up
-// large index operations (such as verification of all contents).
-const smallIndexEntryCountThreshold = 100
+// is eligible to be combined in-memory (up to maxCombinedSmallIndexEntries total)
+// to reduce the number of segments and speed up large index operations
+// (such as snapshot GC and verification of all contents).
+const (
+	smallIndexEntryCountThreshold = 10000
+	maxCombinedSmallIndexEntries  = 2000000
+)
 
 type committedContentIndex struct {
 	rev   atomic.Int64
@@ -55,6 +61,10 @@ type committedContentIndexCache interface {
 	addContentToCache(ctx context.Context, indexBlob blob.ID, data gather.Bytes) error
 	openIndex(ctx context.Context, indexBlob blob.ID) (index.Index, error)
 	expireUnused(ctx context.Context, used []blob.ID) error
+}
+
+func (c *committedContentIndex) openCachedIndex(ctx context.Context, indexBlobID blob.ID) (index.Index, error) {
+	return c.cache.openIndex(ctx, indexBlobID)
 }
 
 func (c *committedContentIndex) revision() int64 {
@@ -249,14 +259,39 @@ func (c *committedContentIndex) use(ctx context.Context, indexFiles []blob.ID, i
 }
 
 func (c *committedContentIndex) combineSmallIndexes(ctx context.Context, m index.Merged) (index.Merged, error) {
-	var toKeep, toMerge index.Merged
+	var toKeep, candidates index.Merged
 
 	for _, ndx := range m {
 		if ndx.ApproximateCount() < smallIndexEntryCountThreshold {
-			toMerge = append(toMerge, ndx)
+			candidates = append(candidates, ndx)
 		} else {
 			toKeep = append(toKeep, ndx)
 		}
+	}
+
+	if len(candidates) <= 1 {
+		return m, nil
+	}
+
+	// Merge smallest shards first so we eliminate the most shards within the memory budget.
+	slices.SortFunc(candidates, func(a, b index.Index) int {
+		return cmp.Compare(a.ApproximateCount(), b.ApproximateCount())
+	})
+
+	var (
+		toMerge      index.Merged
+		totalEntries int
+	)
+
+	for _, ndx := range candidates {
+		cnt := ndx.ApproximateCount()
+		if len(toMerge) > 0 && totalEntries+cnt > maxCombinedSmallIndexEntries {
+			toKeep = append(toKeep, ndx)
+			continue
+		}
+
+		toMerge = append(toMerge, ndx)
+		totalEntries += cnt
 	}
 
 	if len(toMerge) <= 1 {

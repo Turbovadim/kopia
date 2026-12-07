@@ -167,6 +167,53 @@ func (bm *WriteManager) DeleteContent(ctx context.Context, contentID ID) error {
 	return bm.deletePreexistingContent(ctx, bi)
 }
 
+// DeleteContentInfo marks a content as deleted using an Info already obtained from
+// IterateContents, avoiding a redundant lookup across all committed index shards when
+// the content has no uncommitted overlay entry.
+func (bm *WriteManager) DeleteContentInfo(ctx context.Context, ci Info) error {
+	if ci.Deleted {
+		return nil
+	}
+
+	bm.lock()
+	defer bm.unlock(ctx)
+
+	bm.revision.Add(1)
+
+	contentlog.Log1(ctx, bm.log,
+		"delete-content",
+		contentparam.ContentID("contentID", ci.ContentID))
+
+	// remove from all pending packs
+	for _, pp := range bm.pendingPacks {
+		if bi, ok := pp.currentPackItems[ci.ContentID]; ok {
+			if !bi.Deleted {
+				delete(pp.currentPackItems, ci.ContentID)
+			}
+
+			return nil
+		}
+	}
+
+	// remove from all packs that are being written, since they will be committed to index soon
+	for _, pp := range bm.writingPacks {
+		if bi, ok := pp.currentPackItems[ci.ContentID]; ok {
+			if !bi.Deleted {
+				return bm.deletePreexistingContent(ctx, bi)
+			}
+
+			return nil
+		}
+	}
+
+	// if found in uncommitted index builder, add another entry that's marked for deletion
+	if bi, ok := bm.packIndexBuilder[ci.ContentID]; ok {
+		return bm.deletePreexistingContent(ctx, bi)
+	}
+
+	return bm.deletePreexistingContent(ctx, ci)
+}
+
 func (bm *WriteManager) maybeRefreshIndexes(ctx context.Context) error {
 	if bm.permissiveCacheLoading {
 		return nil
@@ -266,8 +313,6 @@ func (bm *WriteManager) addToPackUnlocked(ctx context.Context, contentID ID, dat
 		return errors.Errorf("invalid format version %v", mp.Version)
 	}
 
-	prefix := packPrefixForContentID(contentID)
-
 	var compressedAndEncrypted gather.WriteBuffer
 	defer compressedAndEncrypted.Close()
 
@@ -277,10 +322,25 @@ func (bm *WriteManager) addToPackUnlocked(ctx context.Context, contentID ID, dat
 		return errors.Wrapf(err, "unable to encrypt %q", contentID)
 	}
 
+	return bm.appendEncryptedToPackUnlocked(ctx, contentID, compressedAndEncrypted.Bytes(), uint32(data.Length()), isDeleted, actualComp, previousWriteTime, mp) //nolint:gosec
+}
+
+func (bm *WriteManager) appendEncryptedToPackUnlocked(
+	ctx context.Context,
+	contentID ID,
+	encryptedData gather.Bytes,
+	originalLength uint32,
+	isDeleted bool,
+	actualComp compression.HeaderID,
+	previousWriteTime int64,
+	mp format.MutableParameters,
+) error {
+	prefix := packPrefixForContentID(contentID)
+
 	bm.lock()
 
 	if previousWriteTime < 0 {
-		if _, _, err = bm.getContentInfoReadLocked(ctx, contentID); err == nil {
+		if _, _, err := bm.getContentInfoReadLocked(ctx, contentID); err == nil {
 			// we lost the race while compressing the content, the content now exists.
 			bm.unlock(ctx)
 			return nil
@@ -305,7 +365,7 @@ func (bm *WriteManager) addToPackUnlocked(ctx context.Context, contentID ID, dat
 		contentlog.Log1(ctx, bm.log, "retry-write",
 			blobparam.BlobID("packBlobID", pp.packBlobID))
 
-		if err = bm.writePackAndAddToIndexLocked(ctx, pp); err != nil {
+		if err := bm.writePackAndAddToIndexLocked(ctx, pp); err != nil {
 			bm.unlock(ctx)
 			return errors.Wrap(err, "error writing previously failed pack")
 		}
@@ -323,11 +383,11 @@ func (bm *WriteManager) addToPackUnlocked(ctx context.Context, contentID ID, dat
 		PackBlobID:       pp.packBlobID,
 		PackOffset:       uint32(pp.currentPackData.Length()), //nolint:gosec
 		TimestampSeconds: bm.contentWriteTime(previousWriteTime),
-		FormatVersion:    byte(mp.Version),      //nolint:gosec // value range checked above
-		OriginalLength:   uint32(data.Length()), //nolint:gosec
+		FormatVersion:    byte(mp.Version), //nolint:gosec // value range checked above
+		OriginalLength:   originalLength,
 	}
 
-	if _, err := compressedAndEncrypted.Bytes().WriteTo(pp.currentPackData); err != nil {
+	if _, err := encryptedData.WriteTo(pp.currentPackData); err != nil {
 		bm.unlock(ctx)
 		return errors.Wrapf(err, "unable to append %q to pack data", contentID)
 	}

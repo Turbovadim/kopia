@@ -4,9 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/kopia/kopia/internal/blobcrypto"
 	"github.com/kopia/kopia/internal/contentlog"
@@ -18,6 +21,11 @@ import (
 	"github.com/kopia/kopia/repo/maintenancestats"
 )
 
+const (
+	parallelCompactIndexReads  = 16
+	parallelCompactShardWrites = 8
+)
+
 // ManagerV1 is the append-only implementation of indexblob.Manager
 // based on epoch manager.
 type ManagerV1 struct {
@@ -26,8 +34,15 @@ type ManagerV1 struct {
 	timeNow           func() time.Time
 	formattingOptions IndexFormattingOptions
 	log               *contentlog.Logger
+	openLocalIndex    func(ctx context.Context, blobID blob.ID) (index.Index, error)
 
 	epochMgr *epoch.Manager
+}
+
+// SetLocalIndexOpener configures an optional callback to open already-decrypted local index files
+// during compaction, avoiding redundant downloads and decryption from remote storage.
+func (m *ManagerV1) SetLocalIndexOpener(fn func(ctx context.Context, blobID blob.ID) (index.Index, error)) {
+	m.openLocalIndex = fn
 }
 
 // ListIndexBlobInfos lists active blob info structs.
@@ -81,14 +96,34 @@ func (m *ManagerV1) Compact(ctx context.Context, opt CompactOptions) (*maintenan
 	}, nil
 }
 
+func (m *ManagerV1) openIndexForCompaction(ctx context.Context, indexBlobID blob.ID) (index.Index, error) {
+	if m.openLocalIndex != nil {
+		if ndx, err := m.openLocalIndex(ctx, indexBlobID); err == nil {
+			return ndx, nil
+		}
+	}
+
+	var data gather.WriteBuffer
+	defer data.Close()
+
+	if err := m.enc.GetEncryptedBlob(ctx, indexBlobID, &data); err != nil {
+		return nil, errors.Wrapf(err, "error getting index %q", indexBlobID)
+	}
+
+	ndx, err := index.Open(data.ToByteSlice(), nil, m.enc.crypter.Encryptor().Overhead)
+	if err != nil {
+		return nil, errors.Wrapf(err, "unable to open index blob %q", indexBlobID)
+	}
+
+	return ndx, nil
+}
+
 // CompactEpoch compacts the provided index blobs and writes a new set of blobs.
 func (m *ManagerV1) CompactEpoch(ctx context.Context, blobIDs []blob.ID, outputPrefix blob.ID) error {
 	tmpbld := index.NewOneUseBuilder()
 
-	for _, indexBlob := range blobIDs {
-		if err := addIndexBlobsToBuilder(ctx, m.enc, tmpbld.Add, indexBlob); err != nil {
-			return errors.Wrap(err, "error adding index to builder")
-		}
+	if err := m.loadIndexBlobsIntoBuilder(ctx, blobIDs, tmpbld); err != nil {
+		return errors.Wrap(err, "error adding index to builder")
 	}
 
 	mp, mperr := m.formattingOptions.GetMutableParameters(ctx)
@@ -111,23 +146,126 @@ func (m *ManagerV1) CompactEpoch(ctx context.Context, blobIDs []blob.ID, outputP
 
 	sessionID := fmt.Sprintf("s%x-c%v", rnd[:], len(dataShards))
 
-	var data2 gather.WriteBuffer
-	defer data2.Close()
+	return m.writeCompactedShards(ctx, dataShards, outputPrefix, blob.ID(sessionID))
+}
 
-	for _, data := range dataShards {
-		data2.Reset()
-
-		blobID, err := blobcrypto.Encrypt(m.enc.crypter, data, outputPrefix, blob.ID(sessionID), &data2)
-		if err != nil {
-			return errors.Wrap(err, "error encrypting")
-		}
-
-		if err := m.st.PutBlob(ctx, blobID, data2.Bytes(), blob.PutOptions{}); err != nil {
-			return errors.Wrap(err, "error writing index blob")
-		}
+func (m *ManagerV1) loadIndexBlobsIntoBuilder(ctx context.Context, blobIDs []blob.ID, tmpbld *index.OneUseBuilder) error {
+	if len(blobIDs) == 0 {
+		return nil
 	}
 
-	return nil
+	if len(blobIDs) == 1 {
+		ndx, err := m.openIndexForCompaction(ctx, blobIDs[0])
+		if err != nil {
+			return err
+		}
+		defer ndx.Close() //nolint:errcheck
+
+		return errors.Wrapf(ndx.Iterate(index.AllIDs, func(i index.Info) error {
+			tmpbld.Add(i)
+			return nil
+		}), "error iterating index blob %q", blobIDs[0])
+	}
+
+	var (
+		bldMu   sync.Mutex
+		nextIdx atomic.Int64
+	)
+
+	eg, gctx := errgroup.WithContext(ctx)
+	workers := min(len(blobIDs), parallelCompactIndexReads)
+
+	for range workers {
+		eg.Go(func() error {
+			for {
+				if err := gctx.Err(); err != nil {
+					//nolint:wrapcheck
+					return err
+				}
+
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(blobIDs) {
+					return nil
+				}
+
+				ndx, err := m.openIndexForCompaction(gctx, blobIDs[i])
+				if err != nil {
+					return err
+				}
+
+				bldMu.Lock()
+				iterErr := ndx.Iterate(index.AllIDs, func(info index.Info) error {
+					tmpbld.Add(info)
+					return nil
+				})
+				bldMu.Unlock()
+
+				_ = ndx.Close()
+
+				if iterErr != nil {
+					return errors.Wrapf(iterErr, "error iterating index blob %q", blobIDs[i])
+				}
+			}
+		})
+	}
+
+	//nolint:wrapcheck
+	return eg.Wait()
+}
+
+func (m *ManagerV1) writeCompactedShards(ctx context.Context, dataShards []gather.Bytes, outputPrefix, sessionID blob.ID) error {
+	if len(dataShards) <= 1 {
+		var data2 gather.WriteBuffer
+		defer data2.Close()
+
+		for _, data := range dataShards {
+			data2.Reset()
+
+			blobID, err := blobcrypto.Encrypt(m.enc.crypter, data, outputPrefix, sessionID, &data2)
+			if err != nil {
+				return errors.Wrap(err, "error encrypting")
+			}
+
+			if err := m.st.PutBlob(ctx, blobID, data2.Bytes(), blob.PutOptions{}); err != nil {
+				return errors.Wrap(err, "error writing index blob")
+			}
+		}
+
+		return nil
+	}
+
+	var nextShard atomic.Int64
+
+	eg, gctx := errgroup.WithContext(ctx)
+	workers := min(len(dataShards), parallelCompactShardWrites)
+
+	for range workers {
+		eg.Go(func() error {
+			var data2 gather.WriteBuffer
+			defer data2.Close()
+
+			for {
+				i := int(nextShard.Add(1) - 1)
+				if i >= len(dataShards) {
+					return nil
+				}
+
+				data2.Reset()
+
+				blobID, err := blobcrypto.Encrypt(m.enc.crypter, dataShards[i], outputPrefix, sessionID, &data2)
+				if err != nil {
+					return errors.Wrap(err, "error encrypting")
+				}
+
+				if err := m.st.PutBlob(gctx, blobID, data2.Bytes(), blob.PutOptions{}); err != nil {
+					return errors.Wrap(err, "error writing index blob")
+				}
+			}
+		})
+	}
+
+	//nolint:wrapcheck
+	return eg.Wait()
 }
 
 // WriteIndexBlobs writes dataShards into new index blobs with an optional blob name suffix.

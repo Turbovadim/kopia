@@ -2,7 +2,9 @@
 package snapshotgc
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	"github.com/pkg/errors"
@@ -41,6 +43,24 @@ func findInUseContentIDs(ctx context.Context, log *contentlog.Logger, rep repo.R
 	if err != nil {
 		return errors.Wrap(err, "unable to load manifest IDs")
 	}
+
+	// Group snapshots by source and start time so adjacent snapshots that share directory
+	// and indirect metadata packs stay hot in the bounded metadata cache.
+	slices.SortFunc(manifests, func(a, b *snapshot.Manifest) int {
+		if c := cmp.Compare(a.Source.Host, b.Source.Host); c != 0 {
+			return c
+		}
+
+		if c := cmp.Compare(a.Source.UserName, b.Source.UserName); c != 0 {
+			return c
+		}
+
+		if c := cmp.Compare(a.Source.Path, b.Source.Path); c != 0 {
+			return c
+		}
+
+		return cmp.Compare(a.StartTime, b.StartTime)
+	})
 
 	w, twerr := snapshotfs.NewTreeWalker(ctx, snapshotfs.TreeWalkerOptions{
 		EntryCallback: func(ctx context.Context, _ fs.Entry, oid object.ID, _ string) error {
@@ -157,6 +177,10 @@ func findUnreferencedAndRepairRereferenced(
 			return nil
 		}
 
+		if ci.Deleted {
+			return nil
+		}
+
 		if maintenanceStartTime.Sub(ci.Timestamp()) < safety.MinContentAgeSubjectToGC {
 			contentlog.Log3(ctx, log,
 				"recent unreferenced content",
@@ -177,7 +201,7 @@ func findUnreferencedAndRepairRereferenced(
 		cnt, totalSize := unused.Add(int64(ci.PackedLength))
 
 		if gcDelete {
-			if err := rep.ContentManager().DeleteContent(ctx, ci.ContentID); err != nil {
+			if err := rep.ContentManager().DeleteContentInfo(ctx, ci); err != nil {
 				return errors.Wrap(err, "error deleting content")
 			}
 

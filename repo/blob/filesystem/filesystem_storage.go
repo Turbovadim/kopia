@@ -10,9 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/kopia/kopia/internal/clock"
 	"github.com/kopia/kopia/internal/dirutil"
@@ -36,6 +38,10 @@ const (
 	// defaultListParallelism hides directory read latency on network filesystems.
 	// Kept moderate because callers such as maintenance already list several prefixes concurrently.
 	defaultListParallelism = 8
+
+	// defaultStatParallelism bounds concurrent e.Info() calls inside a single directory so large
+	// directories (such as _/log or x/nXX on network filesystems) do not stat serially.
+	defaultStatParallelism = 16
 )
 
 type fsStorage struct {
@@ -332,6 +338,7 @@ func (fs *fsImpl) ReadDirFiltered(ctx context.Context, dirname string, includeFi
 	}
 
 	fileInfos := make([]os.FileInfo, 0, len(entries))
+	matched := make([]os.DirEntry, 0, len(entries))
 
 	for _, e := range entries {
 		if e.IsDir() {
@@ -343,19 +350,72 @@ func (fs *fsImpl) ReadDirFiltered(ctx context.Context, dirname string, includeFi
 			continue
 		}
 
-		fi, err := e.Info()
+		matched = append(matched, e)
+	}
 
-		if fs.osi.IsNotExist(err) {
-			// we lost the race, the file was deleted since it was listed.
-			continue
+	if len(matched) <= 1 {
+		for _, e := range matched {
+			fi, err := e.Info()
+			if fs.osi.IsNotExist(err) {
+				// we lost the race, the file was deleted since it was listed.
+				continue
+			}
+
+			if err != nil {
+				//nolint:wrapcheck
+				return nil, err
+			}
+
+			fileInfos = append(fileInfos, fi)
 		}
 
-		if err != nil {
-			//nolint:wrapcheck
-			return nil, err
-		}
+		return fileInfos, nil
+	}
 
-		fileInfos = append(fileInfos, fi)
+	statResults := make([]os.FileInfo, len(matched))
+
+	eg, gctx := errgroup.WithContext(ctx)
+	workers := min(len(matched), defaultStatParallelism)
+
+	var nextIdx atomic.Int64
+
+	for range workers {
+		eg.Go(func() error {
+			for {
+				if err := gctx.Err(); err != nil {
+					//nolint:wrapcheck
+					return err
+				}
+
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(matched) {
+					return nil
+				}
+
+				fi, err := matched[i].Info()
+				if fs.osi.IsNotExist(err) {
+					// we lost the race, the file was deleted since it was listed.
+					continue
+				}
+
+				if err != nil {
+					//nolint:wrapcheck
+					return err
+				}
+
+				statResults[i] = fi
+			}
+		})
+	}
+
+	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+
+	for _, fi := range statResults {
+		if fi != nil {
+			fileInfos = append(fileInfos, fi)
+		}
 	}
 
 	return fileInfos, nil

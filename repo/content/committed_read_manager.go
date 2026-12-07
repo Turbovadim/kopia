@@ -59,6 +59,23 @@ var cachedIndexBlobPrefixes = []blob.ID{
 	epoch.EpochMarkerIndexBlobPrefix,
 	epoch.SingleEpochCompactionBlobPrefix,
 	epoch.RangeCheckpointIndexBlobPrefix,
+	epoch.DeletionWatermarkBlobPrefix,
+}
+
+// listCacheIndexBlobPrefixes lists prefixes cached by listcache.
+// UncompactedIndexBlobPrefix ("xn") is excluded because epoch refreshes list per-epoch prefixes
+// ("xn<N>_") and CleanupSupersededIndexes passes a list filter that listcache would clear.
+//
+//nolint:gochecknoglobals
+var listCacheIndexBlobPrefixes = []blob.ID{
+	indexblob.V0IndexBlobPrefix,
+	indexblob.V0CompactionLogBlobPrefix,
+	indexblob.V0CleanupBlobPrefix,
+
+	epoch.EpochMarkerIndexBlobPrefix,
+	epoch.SingleEpochCompactionBlobPrefix,
+	epoch.RangeCheckpointIndexBlobPrefix,
+	epoch.DeletionWatermarkBlobPrefix,
 }
 
 //nolint:gochecknoglobals
@@ -426,7 +443,7 @@ func newListCache(ctx context.Context, st blob.Storage, caching *CachingOptions)
 		return nil, errors.Wrap(err, "unable to get list cache backing storage")
 	}
 
-	return listcache.NewWrapper(st, cacheSt, cachedIndexBlobPrefixes, caching.HMACSecret, caching.MaxListCacheDuration.DurationOrDefault(0)), nil
+	return listcache.NewWrapper(st, cacheSt, listCacheIndexBlobPrefixes, caching.HMACSecret, caching.MaxListCacheDuration.DurationOrDefault(0)), nil
 }
 
 func newCacheBackingStorage(ctx context.Context, caching *CachingOptions, subdir string) (blob.Storage, error) {
@@ -565,6 +582,7 @@ func (sm *SharedManager) setupCachesAndIndexManagers(ctx context.Context, cachin
 		enc.GetEncryptedBlob,
 		sm.namedLogger("committed-content-index"),
 		caching.MinIndexSweepAge.DurationOrDefault(DefaultIndexCacheSweepAge))
+	sm.indexBlobManagerV1.SetLocalIndexOpener(sm.committedContents.openCachedIndex)
 
 	return nil
 }

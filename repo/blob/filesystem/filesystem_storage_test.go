@@ -662,6 +662,78 @@ func TestFileStorage_ListBlobs_SkipsDirectoryMetadata(t *testing.T) {
 	require.ElementsMatch(t, ids, blob.IDsFromMetadata(got))
 }
 
+type barrierDirEntry struct {
+	os.DirEntry
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (e barrierDirEntry) Info() (os.FileInfo, error) {
+	e.arrived <- struct{}{}
+	<-e.release
+
+	return e.DirEntry.Info()
+}
+
+type concurrentStatOS struct {
+	osInterface
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func (o concurrentStatOS) ReadDir(dirname string) ([]os.DirEntry, error) {
+	entries, err := o.osInterface.ReadDir(dirname)
+	for i, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), sharded.CompleteBlobSuffix) {
+			entries[i] = barrierDirEntry{
+				DirEntry: entry,
+				arrived:  o.arrived,
+				release:  o.release,
+			}
+		}
+	}
+
+	return entries, err
+}
+
+func TestFileStorage_ListBlobs_StatsFilesInParallel(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(testlogging.Context(t), 5*time.Second)
+	defer cancel()
+
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+
+	st, err := New(ctx, &Options{
+		Path:            testutil.TempDirectory(t),
+		DirectoryShards: []int{},
+		osInterfaceOverride: concurrentStatOS{
+			osInterface: newMockOS(),
+			arrived:     arrived,
+			release:     release,
+		},
+	}, true)
+	require.NoError(t, err)
+	defer st.Close(ctx)
+
+	ids := []blob.ID{"blob-one", "blob-two"}
+	for _, id := range ids {
+		require.NoError(t, st.PutBlob(ctx, id, gather.FromSlice([]byte("data")), blob.PutOptions{}))
+	}
+
+	go func() {
+		// Both Info() calls must enter concurrently before either is allowed to finish.
+		<-arrived
+		<-arrived
+		close(release)
+	}()
+
+	got, err := blob.ListAllBlobs(ctx, st, "")
+	require.NoError(t, err)
+	require.ElementsMatch(t, ids, blob.IDsFromMetadata(got))
+}
+
 func TestFileStorage_TouchBlob_ErrorHandling(t *testing.T) {
 	t.Parallel()
 

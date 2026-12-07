@@ -75,9 +75,52 @@ func (m Merged) GetInfo(id ID, result *Info) (bool, error) {
 	return found, nil
 }
 
+type indexCursor interface {
+	next(out *Info) (bool, error)
+	close()
+}
+
+type cursorOpener interface {
+	openCursor(r IDRange) (indexCursor, error)
+}
+
+type chanCursor struct {
+	ch   <-chan Info
+	done chan bool
+	wg   *sync.WaitGroup
+}
+
+func openChanCursor(r IDRange, ndx Index) indexCursor {
+	done := make(chan bool)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+
+	return &chanCursor{
+		ch:   iterateChan(r, ndx, done, wg),
+		done: done,
+		wg:   wg,
+	}
+}
+
+func (c *chanCursor) next(out *Info) (bool, error) {
+	it, ok := <-c.ch
+	if !ok {
+		return false, nil
+	}
+
+	*out = it
+
+	return true, nil
+}
+
+func (c *chanCursor) close() {
+	close(c.done)
+	c.wg.Wait()
+}
+
 type nextInfo struct {
-	it Info
-	ch <-chan Info
+	it  Info
+	cur indexCursor
 }
 
 //nolint:recvcheck
@@ -129,27 +172,53 @@ func iterateChan(r IDRange, ndx Index, done chan bool, wg *sync.WaitGroup) <-cha
 // Iterate invokes the provided callback for all unique content IDs in the underlying sources until either
 // all contents have been visited or until an error is returned by the callback.
 func (m Merged) Iterate(r IDRange, cb func(i Info) error) error {
-	var minHeap nextInfoHeap
+	if len(m) == 0 {
+		return nil
+	}
 
-	done := make(chan bool)
+	if len(m) == 1 {
+		return m[0].Iterate(r, cb)
+	}
 
-	wg := &sync.WaitGroup{}
+	cursors := make([]indexCursor, 0, len(m))
+	defer func() {
+		for _, cur := range cursors {
+			cur.close()
+		}
+	}()
+
+	minHeap := make(nextInfoHeap, 0, len(m))
 
 	for _, ndx := range m {
-		wg.Add(1)
+		var (
+			cur indexCursor
+			err error
+		)
 
-		ch := iterateChan(r, ndx, done, wg)
+		if co, ok := ndx.(cursorOpener); ok {
+			cur, err = co.openCursor(r)
+			if err != nil {
+				return err
+			}
+		} else {
+			cur = openChanCursor(r, ndx)
+		}
 
-		it, ok := <-ch
+		cursors = append(cursors, cur)
+
+		var it Info
+
+		ok, err := cur.next(&it)
+		if err != nil {
+			return err
+		}
+
 		if ok {
-			heap.Push(&minHeap, &nextInfo{it, ch})
+			minHeap = append(minHeap, &nextInfo{it: it, cur: cur})
 		}
 	}
 
-	// make sure all iterateChan() complete before we return, otherwise they may be trying to reference
-	// index structures that have been closed.
-	defer wg.Wait()
-	defer close(done)
+	heap.Init(&minHeap)
 
 	var (
 		havePendingItem bool
@@ -157,24 +226,30 @@ func (m Merged) Iterate(r IDRange, cb func(i Info) error) error {
 	)
 
 	for len(minHeap) > 0 {
-		//nolint:forcetypeassert
-		minNextInfo := heap.Pop(&minHeap).(*nextInfo)
-		if !havePendingItem || pendingItem.ContentID != minNextInfo.it.ContentID {
+		top := minHeap[0]
+
+		if !havePendingItem || pendingItem.ContentID != top.it.ContentID {
 			if havePendingItem {
 				if err := cb(pendingItem); err != nil {
 					return err
 				}
 			}
 
-			pendingItem = minNextInfo.it
+			pendingItem = top.it
 			havePendingItem = true
-		} else if contentInfoGreaterThanStruct(&minNextInfo.it, &pendingItem) {
-			pendingItem = minNextInfo.it
+		} else if contentInfoGreaterThanStruct(&top.it, &pendingItem) {
+			pendingItem = top.it
 		}
 
-		it, ok := <-minNextInfo.ch
+		ok, err := top.cur.next(&top.it)
+		if err != nil {
+			return err
+		}
+
 		if ok {
-			heap.Push(&minHeap, &nextInfo{it, minNextInfo.ch})
+			heap.Fix(&minHeap, 0)
+		} else {
+			heap.Pop(&minHeap)
 		}
 	}
 

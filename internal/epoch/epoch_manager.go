@@ -29,6 +29,9 @@ const (
 	initialRefreshAttemptSleep     = 100 * time.Millisecond
 	maxRefreshAttemptSleep         = 15 * time.Second
 	maxRefreshAttemptSleepExponent = 1.5
+
+	legacyDefaultDeleteParallelism = 4
+	defaultEpochDeleteParallelism  = 16
 )
 
 // ParametersProvider provides epoch manager parameters.
@@ -152,8 +155,16 @@ func DefaultParameters() Parameters {
 		MinEpochDuration:                      24 * time.Hour,
 		EpochAdvanceOnCountThreshold:          20,
 		EpochAdvanceOnTotalSizeBytesThreshold: 10 << 20,
-		DeleteParallelism:                     4,
+		DeleteParallelism:                     defaultEpochDeleteParallelism,
 	}
+}
+
+func effectiveDeleteParallelism(configured int) int {
+	if configured <= 0 || configured == legacyDefaultDeleteParallelism {
+		return defaultEpochDeleteParallelism
+	}
+
+	return configured
 }
 
 // CurrentSnapshot captures a point-in time snapshot of a repository indexes, including current epoch
@@ -323,15 +334,17 @@ func (e *Manager) cleanupInternal(ctx context.Context, cs CurrentSnapshot, p *Pa
 
 	var deletedEpochMarkersCount, deletedWatermarksCount atomic.Uint64
 
+	deleteParallelism := effectiveDeleteParallelism(p.DeleteParallelism)
+
 	eg.Go(func() error {
-		deleted, err := e.cleanupEpochMarkers(ctx, cs, p.DeleteParallelism)
+		deleted, err := e.cleanupEpochMarkers(ctx, cs, deleteParallelism)
 		deletedEpochMarkersCount.Store(deleted)
 
 		return err
 	})
 
 	eg.Go(func() error {
-		deleted, err := e.cleanupWatermarks(ctx, cs, maxReplacementTime, p.DeleteParallelism)
+		deleted, err := e.cleanupWatermarks(ctx, cs, maxReplacementTime, deleteParallelism)
 		deletedWatermarksCount.Store(deleted)
 
 		return err
@@ -413,9 +426,30 @@ func (e *Manager) CleanupSupersededIndexes(ctx context.Context) (*maintenancesta
 	contentlog.Log1(ctx, e.log, "Cleaning up superseded index blobs...",
 		logparam.Time("maxReplacementTime", maxReplacementTime))
 
+	eligibleEpochs := map[int]bool{}
+
+	for epoch, replacementSet := range cs.SingleEpochCompactionSets {
+		if blobSetWrittenEarlyEnough(replacementSet, maxReplacementTime) {
+			eligibleEpochs[epoch] = true
+		}
+	}
+
+	if len(eligibleEpochs) == 0 {
+		return &maintenancestats.CleanupSupersededIndexesStats{
+			MaxReplacementTime: maxReplacementTime,
+		}, nil
+	}
+
+	isSuperseded := func(id blob.ID) bool {
+		epoch, ok := epochNumberFromBlobID(id)
+
+		return ok && eligibleEpochs[epoch]
+	}
+
 	// delete uncompacted indexes for epochs that already have single-epoch compaction
 	// that was written sufficiently long ago.
-	blobs, err := blob.ListAllBlobs(ctx, e.st, UncompactedIndexBlobPrefix)
+	// The list filter lets providers such as filesystem skip metadata reads for active epochs.
+	blobs, err := blob.ListAllBlobs(blob.WithListFilter(ctx, isSuperseded), e.st, UncompactedIndexBlobPrefix)
 	if err != nil {
 		return nil, errors.Wrap(err, "error listing uncompacted blobs")
 	}
@@ -425,15 +459,13 @@ func (e *Manager) CleanupSupersededIndexes(ctx context.Context) (*maintenancesta
 	var deletedTotalSize uint64
 
 	for _, bm := range blobs {
-		if epoch, ok := epochNumberFromBlobID(bm.BlobID); ok {
-			if blobSetWrittenEarlyEnough(cs.SingleEpochCompactionSets[epoch], maxReplacementTime) {
-				toDelete = append(toDelete, bm.BlobID)
-				deletedTotalSize += maintenancestats.ToUint64(bm.Length)
-			}
+		if isSuperseded(bm.BlobID) {
+			toDelete = append(toDelete, bm.BlobID)
+			deletedTotalSize += maintenancestats.ToUint64(bm.Length)
 		}
 	}
 
-	if err := blob.DeleteMultiple(ctx, e.st, toDelete, p.DeleteParallelism); err != nil {
+	if err := blob.DeleteMultiple(ctx, e.st, toDelete, effectiveDeleteParallelism(p.DeleteParallelism)); err != nil {
 		return nil, errors.Wrap(err, "unable to delete uncompacted blobs")
 	}
 

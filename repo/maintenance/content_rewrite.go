@@ -21,7 +21,10 @@ import (
 	"github.com/kopia/kopia/repo/maintenancestats"
 )
 
-const parallelContentRewritesCPUMultiplier = 2
+const (
+	parallelContentRewritesCPUMultiplier = 2
+	maxParallelShortPackRewrites         = 8
+)
 
 // RewriteContentsOptions provides options for RewriteContents.
 type RewriteContentsOptions struct {
@@ -39,6 +42,11 @@ const shortPackThresholdPercent = 60 // blocks below 60% of max block size are c
 type contentInfoOrError struct {
 	content.Info
 	err error
+}
+
+type packRewriteJob struct {
+	packID   blob.ID
+	contents []content.Info
 }
 
 // RewriteContents rewrites contents according to provided criteria and creates new
@@ -61,8 +69,6 @@ func RewriteContents(ctx context.Context, rep repo.DirectRepositoryWriter, opt *
 		contentlog.Log(ctx, log, "Rewriting contents...")
 	}
 
-	cnt := getContentToRewrite(ctx, rep, opt, safety)
-
 	var (
 		toRewrite, retained, rewritten stats.CountSum
 		failedCount                    atomic.Uint64
@@ -72,70 +78,85 @@ func RewriteContents(ctx context.Context, rep repo.DirectRepositoryWriter, opt *
 		opt.Parallel = runtime.NumCPU() * parallelContentRewritesCPUMultiplier
 	}
 
-	var wg sync.WaitGroup
+	ignoreDeletedRewriteError := envflag.Bool("KOPIA_IGNORE_MAINTENANCE_REWRITE_ERROR")
 
-	for range opt.Parallel {
-		wg.Go(func() {
-			for c := range cnt {
-				if c.err != nil {
-					failedCount.Add(1)
+	recordRewriteResult := func(c content.Info, err error) {
+		if err == nil {
+			rewritten.Add(int64(c.PackedLength))
+			return
+		}
 
-					return
-				}
+		// provide option to ignore failures when rewriting deleted contents during maintenance
+		// this is for advanced use only
+		if ignoreDeletedRewriteError && c.Deleted {
+			contentlog.Log2(ctx, log,
+				"IGNORED: unable to rewrite deleted content",
+				contentparam.ContentID("contentID", c.ContentID),
+				logparam.Error("error", err))
+		} else {
+			contentlog.Log2(ctx, log,
+				"unable to rewrite content",
+				contentparam.ContentID("contentID", c.ContentID),
+				logparam.Error("error", err))
 
-				age := rep.Time().Sub(c.Timestamp())
-				if age < safety.RewriteMinAge {
+			failedCount.Add(1)
+		}
+	}
+
+	if opt.ShortPacks {
+		rewriteShortPacks(ctx, rep, opt, safety, log, &toRewrite, &retained, &failedCount, recordRewriteResult)
+	}
+
+	if len(opt.ContentIDs) > 0 || opt.FormatVersion != 0 {
+		cnt := getContentToRewrite(ctx, rep, opt)
+
+		var wg sync.WaitGroup
+
+		for range opt.Parallel {
+			wg.Go(func() {
+				for c := range cnt {
+					if c.err != nil {
+						failedCount.Add(1)
+
+						return
+					}
+
+					age := rep.Time().Sub(c.Timestamp())
+					if age < safety.RewriteMinAge {
+						contentlog.Log5(ctx, log,
+							"Not rewriting content",
+							contentparam.ContentID("contentID", c.ContentID),
+							logparam.UInt32("bytes", c.PackedLength),
+							blobparam.BlobID("packBlobID", c.PackBlobID),
+							logparam.Bool("deleted", c.Deleted),
+							logparam.Duration("age", age))
+
+						retained.Add(int64(c.PackedLength))
+
+						continue
+					}
+
 					contentlog.Log5(ctx, log,
-						"Not rewriting content",
+						"Rewriting content",
 						contentparam.ContentID("contentID", c.ContentID),
 						logparam.UInt32("bytes", c.PackedLength),
 						blobparam.BlobID("packBlobID", c.PackBlobID),
 						logparam.Bool("deleted", c.Deleted),
 						logparam.Duration("age", age))
 
-					retained.Add(int64(c.PackedLength))
+					toRewrite.Add(int64(c.PackedLength))
 
-					continue
-				}
-
-				contentlog.Log5(ctx, log,
-					"Rewriting content",
-					contentparam.ContentID("contentID", c.ContentID),
-					logparam.UInt32("bytes", c.PackedLength),
-					blobparam.BlobID("packBlobID", c.PackBlobID),
-					logparam.Bool("deleted", c.Deleted),
-					logparam.Duration("age", age))
-
-				toRewrite.Add(int64(c.PackedLength))
-
-				if opt.DryRun {
-					continue
-				}
-
-				if err := rep.ContentManager().RewriteContent(ctx, c.ContentID); err != nil {
-					// provide option to ignore failures when rewriting deleted contents during maintenance
-					// this is for advanced use only
-					if envflag.Bool("KOPIA_IGNORE_MAINTENANCE_REWRITE_ERROR") && c.Deleted {
-						contentlog.Log2(ctx, log,
-							"IGNORED: unable to rewrite deleted content",
-							contentparam.ContentID("contentID", c.ContentID),
-							logparam.Error("error", err))
-					} else {
-						contentlog.Log2(ctx, log,
-							"unable to rewrite content",
-							contentparam.ContentID("contentID", c.ContentID),
-							logparam.Error("error", err))
-
-						failedCount.Add(1)
+					if opt.DryRun {
+						continue
 					}
-				} else {
-					rewritten.Add(int64(c.PackedLength))
-				}
-			}
-		})
-	}
 
-	wg.Wait()
+					recordRewriteResult(c.Info, rep.ContentManager().RewriteContent(ctx, c.ContentID))
+				}
+			})
+		}
+
+		wg.Wait()
+	}
 
 	toRewriteCount, toRewriteBytes := toRewrite.Approximate()
 	retainedCount, retainedBytes := retained.Approximate()
@@ -163,64 +184,39 @@ func RewriteContents(ctx context.Context, rep repo.DirectRepositoryWriter, opt *
 	return nil, errors.Errorf("failed to rewrite %v contents", failedCount.Load())
 }
 
-func getContentToRewrite(ctx context.Context, rep repo.DirectRepository, opt *RewriteContentsOptions, safety SafetyParameters) <-chan contentInfoOrError {
-	ch := make(chan contentInfoOrError)
+func rewriteShortPacks(
+	ctx context.Context,
+	rep repo.DirectRepositoryWriter,
+	opt *RewriteContentsOptions,
+	safety SafetyParameters,
+	log *contentlog.Logger,
+	toRewrite, retained *stats.CountSum,
+	failedCount *atomic.Uint64,
+	recordRewriteResult func(content.Info, error),
+) {
+	mp, mperr := rep.ContentReader().ContentFormat().GetMutableParameters(ctx)
+	if mperr != nil {
+		return
+	}
 
-	go func() {
-		defer close(ch)
+	threshold := int64(mp.MaxPackSize * shortPackThresholdPercent / 100) //nolint:mnd
 
-		// get content IDs listed on command line
-		findContentInfos(ctx, rep, ch, opt.ContentIDs)
+	packWorkers := min(opt.Parallel, maxParallelShortPackRewrites)
+	packCh := make(chan packRewriteJob, packWorkers*2) //nolint:mnd
 
-		// add all content IDs from short packs
-		if opt.ShortPacks {
-			mp, mperr := rep.ContentReader().ContentFormat().GetMutableParameters(ctx)
-			if mperr == nil {
-				threshold := int64(mp.MaxPackSize * shortPackThresholdPercent / 100) //nolint:mnd
-				findContentInShortPacks(ctx, rep, ch, threshold, opt, safety)
-			}
-		}
+	var wg sync.WaitGroup
 
-		// add all blocks with given format version
-		if opt.FormatVersion != 0 {
-			findContentWithFormatVersion(ctx, rep, ch, opt)
-		}
-	}()
-
-	return ch
-}
-
-func findContentInfos(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, contentIDs []content.ID) {
-	for _, contentID := range contentIDs {
-		i, err := rep.ContentInfo(ctx, contentID)
-		if err != nil {
-			ch <- contentInfoOrError{err: errors.Wrapf(err, "unable to get info for content %q", contentID)}
-		} else {
-			ch <- contentInfoOrError{Info: i}
+	if !opt.DryRun {
+		for range packWorkers {
+			wg.Go(func() {
+				for job := range packCh {
+					rep.ContentManager().RewritePackContents(ctx, job.packID, job.contents, recordRewriteResult)
+				}
+			})
 		}
 	}
-}
 
-func findContentWithFormatVersion(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, opt *RewriteContentsOptions) {
-	_ = rep.ContentReader().IterateContents(
-		ctx,
-		content.IterateOptions{
-			Range:          opt.ContentIDRange,
-			IncludeDeleted: true,
-		},
-		func(b content.Info) error {
-			if int(b.FormatVersion) == opt.FormatVersion && strings.HasPrefix(string(b.PackBlobID), string(opt.PackPrefix)) {
-				ch <- contentInfoOrError{Info: b}
-			}
-
-			return nil
-		},
-	)
-}
-
-func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, threshold int64, opt *RewriteContentsOptions, safety SafetyParameters) {
 	var prefixes []blob.ID
-
 	if opt.PackPrefix != "" {
 		prefixes = append(prefixes, opt.PackPrefix)
 	}
@@ -230,26 +226,46 @@ func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch 
 		firstPackByPrefix = map[blob.ID]content.PackInfo{}
 	)
 
-	prefetch := !opt.DryRun && envflag.Bool("KOPIA_PREFETCH_SHORT_PACKS")
 	emitPack := func(pi content.PackInfo) {
-		// Fetch the pack once when many eligible contents would otherwise need separate range reads.
-		const minEligibleContents = 64
-		if prefetch && len(pi.ContentInfos) >= minEligibleContents {
-			now := rep.Time()
-			eligible := 0
-			for _, ci := range pi.ContentInfos {
-				if now.Sub(ci.Timestamp()) >= safety.RewriteMinAge {
-					eligible++
-					if eligible == minEligibleContents {
-						rep.PrefetchContents(ctx, []content.ID{ci.ContentID}, "blobs")
-						break
-					}
-				}
+		now := rep.Time()
+		eligible := make([]content.Info, 0, len(pi.ContentInfos))
+
+		for _, ci := range pi.ContentInfos {
+			age := now.Sub(ci.Timestamp())
+			if age < safety.RewriteMinAge {
+				contentlog.Log5(ctx, log,
+					"Not rewriting content",
+					contentparam.ContentID("contentID", ci.ContentID),
+					logparam.UInt32("bytes", ci.PackedLength),
+					blobparam.BlobID("packBlobID", ci.PackBlobID),
+					logparam.Bool("deleted", ci.Deleted),
+					logparam.Duration("age", age))
+
+				retained.Add(int64(ci.PackedLength))
+
+				continue
+			}
+
+			contentlog.Log5(ctx, log,
+				"Rewriting content",
+				contentparam.ContentID("contentID", ci.ContentID),
+				logparam.UInt32("bytes", ci.PackedLength),
+				blobparam.BlobID("packBlobID", ci.PackBlobID),
+				logparam.Bool("deleted", ci.Deleted),
+				logparam.Duration("age", age))
+
+			toRewrite.Add(int64(ci.PackedLength))
+
+			if !opt.DryRun {
+				eligible = append(eligible, ci)
 			}
 		}
 
-		for _, ci := range pi.ContentInfos {
-			ch <- contentInfoOrError{Info: ci}
+		if len(eligible) > 0 {
+			packCh <- packRewriteJob{
+				packID:   pi.PackID,
+				contents: eligible,
+			}
 		}
 	}
 
@@ -288,8 +304,57 @@ func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch 
 			return nil
 		},
 	)
+	close(packCh)
+
 	if err != nil {
-		ch <- contentInfoOrError{err: err}
-		return
+		failedCount.Add(1)
 	}
+
+	wg.Wait()
+}
+
+func getContentToRewrite(ctx context.Context, rep repo.DirectRepository, opt *RewriteContentsOptions) <-chan contentInfoOrError {
+	ch := make(chan contentInfoOrError)
+
+	go func() {
+		defer close(ch)
+
+		// get content IDs listed on command line
+		findContentInfos(ctx, rep, ch, opt.ContentIDs)
+
+		// add all blocks with given format version
+		if opt.FormatVersion != 0 {
+			findContentWithFormatVersion(ctx, rep, ch, opt)
+		}
+	}()
+
+	return ch
+}
+
+func findContentInfos(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, contentIDs []content.ID) {
+	for _, contentID := range contentIDs {
+		i, err := rep.ContentInfo(ctx, contentID)
+		if err != nil {
+			ch <- contentInfoOrError{err: errors.Wrapf(err, "unable to get info for content %q", contentID)}
+		} else {
+			ch <- contentInfoOrError{Info: i}
+		}
+	}
+}
+
+func findContentWithFormatVersion(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, opt *RewriteContentsOptions) {
+	_ = rep.ContentReader().IterateContents(
+		ctx,
+		content.IterateOptions{
+			Range:          opt.ContentIDRange,
+			IncludeDeleted: true,
+		},
+		func(b content.Info) error {
+			if int(b.FormatVersion) == opt.FormatVersion && strings.HasPrefix(string(b.PackBlobID), string(opt.PackPrefix)) {
+				ch <- contentInfoOrError{Info: b}
+			}
+
+			return nil
+		},
+	)
 }

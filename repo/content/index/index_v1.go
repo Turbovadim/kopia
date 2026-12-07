@@ -144,6 +144,56 @@ func (b *indexV1) Iterate(r IDRange, cb func(Info) error) error {
 	return nil
 }
 
+type indexV1Cursor struct {
+	b      *indexV1
+	pos    int
+	stride int
+	endID  IDPrefix
+}
+
+func (b *indexV1) openCursor(r IDRange) (indexCursor, error) {
+	startPos, err := b.findEntryPosition(r.StartID)
+	if err != nil {
+		return nil, errors.Wrap(err, "could not find starting position")
+	}
+
+	return &indexV1Cursor{
+		b:      b,
+		pos:    startPos,
+		stride: b.hdr.keySize + b.hdr.valueSize,
+		endID:  r.EndID,
+	}, nil
+}
+
+func (c *indexV1Cursor) next(out *Info) (bool, error) {
+	if c.pos >= c.b.hdr.entryCount {
+		return false, nil
+	}
+
+	entry, err := safeSlice(c.b.data, int64(v1HeaderSize+c.stride*c.pos), c.stride)
+	if err != nil {
+		return false, errors.Wrap(err, "unable to read from index")
+	}
+
+	key := entry[0:c.b.hdr.keySize]
+
+	contentID := bytesToContentID(key)
+	if contentID.comparePrefix(c.endID) >= 0 {
+		c.pos = c.b.hdr.entryCount
+		return false, nil
+	}
+
+	if err := c.b.entryToInfoStruct(contentID, entry[c.b.hdr.keySize:], out); err != nil {
+		return false, errors.Wrap(err, "invalid index data")
+	}
+
+	c.pos++
+
+	return true, nil
+}
+
+func (c *indexV1Cursor) close() {}
+
 func (b *indexV1) findEntryPosition(contentID IDPrefix) (int, error) {
 	stride := b.hdr.keySize + b.hdr.valueSize
 

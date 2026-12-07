@@ -108,11 +108,11 @@ func CleanupLogs(ctx context.Context, rep repo.DirectRepositoryWriter, opt LogRe
 
 	contentlog.Log1(ctx, log, "Clean up logs", result)
 
-	if !opt.DryRun {
-		for _, bm := range toDelete {
-			if err := rep.BlobStorage().DeleteBlob(ctx, bm.BlobID); err != nil {
-				return nil, errors.Wrapf(err, "error deleting log %v", bm.BlobID)
-			}
+	const cleanupLogsDeleteParallelism = 16
+
+	if !opt.DryRun && len(toDelete) > 0 {
+		if err := blob.DeleteMultiple(ctx, rep.BlobStorage(), blob.IDsFromMetadata(toDelete), cleanupLogsDeleteParallelism); err != nil {
+			return nil, errors.Wrap(err, "error deleting logs")
 		}
 
 		result.DeletedBlobCount = result.ToDeleteBlobCount

@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/kopia/kopia/internal/blobcrypto"
 	"github.com/kopia/kopia/internal/envflag"
@@ -177,52 +180,89 @@ func SessionIDFromBlobID(b blob.ID) SessionID {
 
 // ListActiveSessions returns a set of all active sessions in a given storage.
 func (bm *WriteManager) ListActiveSessions(ctx context.Context) (map[SessionID]*SessionInfo, error) {
+	sessions, _, err := bm.ListActiveSessionsAndBlobs(ctx)
+
+	return sessions, err
+}
+
+// ListActiveSessionsAndBlobs returns all active sessions along with the raw session blob metadata
+// listed from storage, so callers like pack GC do not need to list the session prefix twice.
+func (bm *WriteManager) ListActiveSessionsAndBlobs(ctx context.Context) (map[SessionID]*SessionInfo, []blob.Metadata, error) {
 	blobs, err := blob.ListAllBlobs(ctx, bm.st, BlobIDPrefixSession)
 	if err != nil {
-		return nil, errors.Wrap(err, "unable to list session blobs")
+		return nil, nil, errors.Wrap(err, "unable to list session blobs")
 	}
 
 	m := map[SessionID]*SessionInfo{}
-
-	var payload gather.WriteBuffer
-	defer payload.Close()
-
-	var decrypted gather.WriteBuffer
-	defer decrypted.Close()
-
-	for _, b := range blobs {
-		payload.Reset()
-		decrypted.Reset()
-
-		sid := SessionIDFromBlobID(b.BlobID)
-		if sid == "" {
-			return nil, errors.Errorf("found invalid session blob %v", b.BlobID)
-		}
-
-		si := &SessionInfo{}
-
-		err := bm.st.GetBlob(ctx, b.BlobID, 0, -1, &payload)
-		if err != nil {
-			if errors.Is(err, blob.ErrBlobNotFound) {
-				continue
-			}
-
-			return nil, errors.Wrapf(err, "error loading session: %v", b.BlobID)
-		}
-
-		err = blobcrypto.Decrypt(bm.format, payload.Bytes(), b.BlobID, &decrypted)
-		if err != nil {
-			return nil, errors.Wrapf(err, "error decrypting session: %v", b.BlobID)
-		}
-
-		if err := json.NewDecoder(decrypted.Bytes().Reader()).Decode(si); err != nil {
-			return nil, errors.Wrapf(err, "error parsing session: %v", b.BlobID)
-		}
-
-		if old := m[sid]; old == nil || si.CheckpointTime.After(old.CheckpointTime) {
-			m[sid] = si
-		}
+	if len(blobs) == 0 {
+		return m, blobs, nil
 	}
 
-	return m, nil
+	var (
+		mu      sync.Mutex
+		nextIdx atomic.Int64
+	)
+
+	const parallelSessionReads = 8
+
+	workers := min(len(blobs), parallelSessionReads)
+
+	eg, gctx := errgroup.WithContext(ctx)
+
+	for range workers {
+		eg.Go(func() error {
+			var payload gather.WriteBuffer
+			defer payload.Close()
+
+			var decrypted gather.WriteBuffer
+			defer decrypted.Close()
+
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(blobs) {
+					return nil
+				}
+
+				b := blobs[i]
+
+				payload.Reset()
+				decrypted.Reset()
+
+				sid := SessionIDFromBlobID(b.BlobID)
+				if sid == "" {
+					return errors.Errorf("found invalid session blob %v", b.BlobID)
+				}
+
+				si := &SessionInfo{}
+
+				if err := bm.st.GetBlob(gctx, b.BlobID, 0, -1, &payload); err != nil {
+					if errors.Is(err, blob.ErrBlobNotFound) {
+						continue
+					}
+
+					return errors.Wrapf(err, "error loading session: %v", b.BlobID)
+				}
+
+				if err := blobcrypto.Decrypt(bm.format, payload.Bytes(), b.BlobID, &decrypted); err != nil {
+					return errors.Wrapf(err, "error decrypting session: %v", b.BlobID)
+				}
+
+				if err := json.NewDecoder(decrypted.Bytes().Reader()).Decode(si); err != nil {
+					return errors.Wrapf(err, "error parsing session: %v", b.BlobID)
+				}
+
+				mu.Lock()
+				if old := m[sid]; old == nil || si.CheckpointTime.After(old.CheckpointTime) {
+					m[sid] = si
+				}
+				mu.Unlock()
+			}
+		})
+	}
+
+	if err := eg.Wait(); err != nil {
+		return nil, nil, err
+	}
+
+	return m, blobs, nil
 }

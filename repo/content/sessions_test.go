@@ -1,6 +1,8 @@
 package content
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,7 +13,9 @@ import (
 	"github.com/kopia/kopia/internal/epoch"
 	"github.com/kopia/kopia/internal/faketime"
 	"github.com/kopia/kopia/internal/testlogging"
+	"github.com/kopia/kopia/internal/testutil"
 	"github.com/kopia/kopia/repo/blob"
+	"github.com/kopia/kopia/repo/blob/filesystem"
 	"github.com/kopia/kopia/repo/content/index"
 	"github.com/kopia/kopia/repo/format"
 )
@@ -172,4 +176,61 @@ func TestWriteSessionMarkerLockedWithClockSkew(t *testing.T) {
 	err = bm.writeSessionMarkerLocked(ctx)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "clock skew detected")
+}
+
+type recordingListStorage struct {
+	blob.Storage
+
+	mu       sync.Mutex
+	prefixes []blob.ID
+}
+
+func (s *recordingListStorage) ListBlobs(ctx context.Context, prefix blob.ID, cb func(blob.Metadata) error) error {
+	s.mu.Lock()
+	s.prefixes = append(s.prefixes, prefix)
+	s.mu.Unlock()
+
+	return s.Storage.ListBlobs(ctx, prefix, cb)
+}
+
+func TestIterateUnreferencedPacks_FilesystemAvoidsHexPrefixFanout(t *testing.T) {
+	t.Parallel()
+
+	ctx := testlogging.Context(t)
+	fsSt, err := filesystem.New(ctx, &filesystem.Options{
+		Path: testutil.TempDirectory(t),
+	}, true)
+	require.NoError(t, err)
+	defer fsSt.Close(ctx)
+
+	rec := &recordingListStorage{Storage: fsSt}
+
+	bm, err := NewManagerForTesting(ctx, rec, mustCreateFormatProvider(t, &format.ContentFormat{
+		Hash:            "HMAC-SHA256-128",
+		Encryption:      "AES256-GCM-HMAC-SHA256",
+		HMACSecret:      []byte("foo"),
+		MasterKey:       []byte("0123456789abcdef0123456789abcdef"),
+		Version:         2,
+		MaxPackSize:     maxPackSize,
+		IndexVersion:    index.Version2,
+		EpochParameters: epoch.DefaultParameters(),
+	}), nil, nil)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { bm.CloseShared(testlogging.ContextForCleanup(t)) })
+
+	rec.mu.Lock()
+	rec.prefixes = nil
+	rec.mu.Unlock()
+
+	err = bm.IterateUnreferencedPacks(ctx, []blob.ID{"p", "q"}, 16, func(blob.Metadata) error {
+		return nil
+	})
+	require.NoError(t, err)
+
+	rec.mu.Lock()
+	got := append([]blob.ID(nil), rec.prefixes...)
+	rec.mu.Unlock()
+
+	require.ElementsMatch(t, []blob.ID{"p", "q"}, got)
 }

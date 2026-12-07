@@ -263,7 +263,7 @@ func (bm *WriteManager) IterateUnreferencedPacks(ctx context.Context, blobPrefix
 
 	var prefixes []blob.ID
 
-	if parallelism <= len(blobPrefixes) {
+	if parallelism <= len(blobPrefixes) || isInternallyParallelStorage(bm.st) {
 		prefixes = append(prefixes, blobPrefixes...)
 	} else {
 		// iterate {p,q}[0-9,a-f]
@@ -298,4 +298,10 @@ func (bm *WriteManager) IterateUnreferencedPacks(ctx context.Context, blobPrefix
 	contentlog.Log1(ctx, bm.log, "found pack blobs not in use", logparam.Int("unusedCount", int(unusedCount.Load())))
 
 	return nil
+}
+
+// isInternallyParallelStorage reports whether st already parallelizes directory walks inside
+// a single ListBlobs call, so splitting prefixes into 16 hex shards only duplicates parent reads.
+func isInternallyParallelStorage(st blob.Storage) bool {
+	return st.ConnectionInfo().Type == "filesystem"
 }

@@ -69,14 +69,19 @@ func DeleteUnreferencedPacks(ctx context.Context, rep repo.DirectRepositoryWrite
 	// iterate unreferenced packs and count them + optionally send to the channel to be deleted
 	contentlog.Log(ctx, log, "Looking for unreferenced pack blobs...")
 
-	var prefixes []blob.ID
+	var (
+		prefixes            []blob.ID
+		includeSessionBlobs bool
+	)
+
 	if p := opt.Prefix; p != "" {
 		prefixes = append(prefixes, p)
 	} else {
-		prefixes = append(prefixes, content.PackBlobIDPrefixRegular, content.PackBlobIDPrefixSpecial, content.BlobIDPrefixSession)
+		prefixes = append(prefixes, content.PackBlobIDPrefixRegular, content.PackBlobIDPrefixSpecial)
+		includeSessionBlobs = true
 	}
 
-	activeSessions, err := rep.ContentManager().ListActiveSessions(ctx)
+	activeSessions, sessionBlobs, err := rep.ContentManager().ListActiveSessionsAndBlobs(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "unable to load active sessions")
 	}
@@ -93,9 +98,7 @@ func DeleteUnreferencedPacks(ctx context.Context, rep repo.DirectRepositoryWrite
 
 	cutoffTime = cutoffTime.Add(cutoffTimeSlack)
 
-	// iterate all pack blobs + session blobs and keep ones that are too young or
-	// belong to alive sessions.
-	if err := rep.ContentManager().IterateUnreferencedPacks(ctx, prefixes, opt.Parallel, func(bm blob.Metadata) error {
+	processUnreferenced := func(bm blob.Metadata) error {
 		if bm.Timestamp.After(cutoffTime) {
 			retained.Add(bm.Length)
 
@@ -140,8 +143,20 @@ func DeleteUnreferencedPacks(ctx context.Context, rep repo.DirectRepositoryWrite
 		}
 
 		return nil
-	}); err != nil {
+	}
+
+	// iterate all pack blobs + session blobs and keep ones that are too young or
+	// belong to alive sessions.
+	if err := rep.ContentManager().IterateUnreferencedPacks(ctx, prefixes, opt.Parallel, processUnreferenced); err != nil {
 		return nil, errors.Wrap(err, "error looking for unreferenced pack blobs")
+	}
+
+	if includeSessionBlobs {
+		for _, bm := range sessionBlobs {
+			if err := processUnreferenced(bm); err != nil {
+				return nil, errors.Wrap(err, "error processing session blobs")
+			}
+		}
 	}
 
 	close(unused)

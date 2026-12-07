@@ -2,6 +2,8 @@ package sharded_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +49,77 @@ func TestShardedOpenLatestFileStorage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, st.PutBlob(ctx, "foobarbaz12345678910123213123", gather.FromSlice([]byte{1, 2, 3}), blob.PutOptions{}))
 	require.FileExists(t, filepath.Join(dir, "f", "oob", "arbaz12345678910123213123.f"))
+}
+
+type blockingShardReader struct {
+	sharded.Impl
+	root     string
+	started  chan struct{}
+	canceled chan struct{}
+	release  chan struct{}
+}
+
+func (r *blockingShardReader) ReadDirFiltered(ctx context.Context, path string, include func(string) bool) ([]os.FileInfo, error) {
+	if path != r.root {
+		close(r.started)
+		<-ctx.Done()
+		close(r.canceled)
+		<-r.release
+		include("filtered.f")
+
+		return nil, ctx.Err()
+	}
+
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+
+	return dir.Readdir(-1)
+}
+
+func TestListBlobsWaitsForFilterAfterCallbackError(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(testlogging.Context(t))
+	defer cancel()
+
+	root := testutil.TempDirectory(t)
+	require.NoError(t, os.Mkdir(filepath.Join(root, "shard"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "test.f"), nil, 0o600))
+
+	r := &blockingShardReader{
+		root: root, started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{}),
+	}
+	defer close(r.release)
+
+	st := sharded.New(r, root, sharded.Options{ListParallelism: 2}, true)
+	errStop := errors.New("stop listing")
+	done := make(chan error, 1)
+
+	go func() {
+		done <- st.ListBlobs(blob.WithListFilter(ctx, func(blob.ID) bool { return true }), "", func(blob.Metadata) error {
+			<-r.started
+
+			return errStop
+		})
+	}()
+
+	select {
+	case <-r.canceled:
+	case err := <-done:
+		t.Fatalf("listing returned before canceling shard workers: %v", err)
+	}
+
+	select {
+	case err := <-done:
+		t.Fatalf("listing returned before shard workers completed: %v", err)
+	default:
+	}
+
+	r.release <- struct{}{}
+	require.ErrorIs(t, <-done, errStop)
 }
 
 func TestShardedFileStorage(t *testing.T) {

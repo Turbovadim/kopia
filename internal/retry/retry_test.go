@@ -73,3 +73,28 @@ func TestRetryContextCancel(t *testing.T) {
 		return errRetriable
 	}, isRetriable))
 }
+
+func TestRetry_NoSleepAfterLastAttempt(t *testing.T) {
+	t.Parallel()
+
+	ctx := testlogging.Context(t)
+
+	err := PeriodicallyNoValue(ctx, time.Hour, 1, "single-attempt", func() error {
+		return errRetriable
+	}, isRetriable)
+
+	require.ErrorIs(t, err, errRetriable)
+}
+
+func TestRetry_CancelDuringSleep(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(testlogging.Context(t), 50*time.Millisecond)
+	defer cancel()
+
+	err := PeriodicallyNoValue(ctx, time.Hour, 3, "canceled-while-sleeping", func() error {
+		return errRetriable
+	}, isRetriable)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

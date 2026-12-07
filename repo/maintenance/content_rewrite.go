@@ -61,7 +61,7 @@ func RewriteContents(ctx context.Context, rep repo.DirectRepositoryWriter, opt *
 		contentlog.Log(ctx, log, "Rewriting contents...")
 	}
 
-	cnt := getContentToRewrite(ctx, rep, opt)
+	cnt := getContentToRewrite(ctx, rep, opt, safety)
 
 	var (
 		toRewrite, retained, rewritten stats.CountSum
@@ -163,7 +163,7 @@ func RewriteContents(ctx context.Context, rep repo.DirectRepositoryWriter, opt *
 	return nil, errors.Errorf("failed to rewrite %v contents", failedCount.Load())
 }
 
-func getContentToRewrite(ctx context.Context, rep repo.DirectRepository, opt *RewriteContentsOptions) <-chan contentInfoOrError {
+func getContentToRewrite(ctx context.Context, rep repo.DirectRepository, opt *RewriteContentsOptions, safety SafetyParameters) <-chan contentInfoOrError {
 	ch := make(chan contentInfoOrError)
 
 	go func() {
@@ -177,7 +177,7 @@ func getContentToRewrite(ctx context.Context, rep repo.DirectRepository, opt *Re
 			mp, mperr := rep.ContentReader().ContentFormat().GetMutableParameters(ctx)
 			if mperr == nil {
 				threshold := int64(mp.MaxPackSize * shortPackThresholdPercent / 100) //nolint:mnd
-				findContentInShortPacks(ctx, rep, ch, threshold, opt)
+				findContentInShortPacks(ctx, rep, ch, threshold, opt, safety)
 			}
 		}
 
@@ -217,7 +217,7 @@ func findContentWithFormatVersion(ctx context.Context, rep repo.DirectRepository
 		})
 }
 
-func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, threshold int64, opt *RewriteContentsOptions) {
+func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch chan contentInfoOrError, threshold int64, opt *RewriteContentsOptions, safety SafetyParameters) {
 	var prefixes []blob.ID
 
 	if opt.PackPrefix != "" {
@@ -228,6 +228,29 @@ func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch 
 		packCountByPrefix = map[blob.ID]int{}
 		firstPackByPrefix = map[blob.ID]content.PackInfo{}
 	)
+
+	prefetch := !opt.DryRun && os.Getenv("KOPIA_PREFETCH_SHORT_PACKS") == "1"
+	emitPack := func(pi content.PackInfo) {
+		// Fetch the pack once when many eligible contents would otherwise need separate range reads.
+		const minEligibleContents = 64
+		if prefetch && len(pi.ContentInfos) >= minEligibleContents {
+			now := rep.Time()
+			eligible := 0
+			for _, ci := range pi.ContentInfos {
+				if now.Sub(ci.Timestamp()) >= safety.RewriteMinAge {
+					eligible++
+					if eligible == minEligibleContents {
+						rep.PrefetchContents(ctx, []content.ID{ci.ContentID}, "blobs")
+						break
+					}
+				}
+			}
+		}
+
+		for _, ci := range pi.ContentInfos {
+			ch <- contentInfoOrError{Info: ci}
+		}
+	}
 
 	err := rep.ContentReader().IteratePacks(
 		ctx,
@@ -254,16 +277,12 @@ func findContentInShortPacks(ctx context.Context, rep repo.DirectRepository, ch 
 			//nolint:mnd
 			if packCountByPrefix[prefix] == 2 {
 				// when we encounter the 2nd pack, emit contents from the first one too.
-				for _, ci := range firstPackByPrefix[prefix].ContentInfos {
-					ch <- contentInfoOrError{Info: ci}
-				}
+				emitPack(firstPackByPrefix[prefix])
 
 				firstPackByPrefix[prefix] = content.PackInfo{}
 			}
 
-			for _, ci := range pi.ContentInfos {
-				ch <- contentInfoOrError{Info: ci}
-			}
+			emitPack(pi)
 
 			return nil
 		},

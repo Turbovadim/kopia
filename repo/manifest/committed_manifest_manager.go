@@ -208,12 +208,8 @@ func (m *committedManifestManager) loadManifestContentsLocked(manifests map[cont
 		}
 	}
 
-	// after merging, remove contents marked as deleted.
-	for k, e := range m.committedEntries {
-		if e.Deleted {
-			delete(m.committedEntries, k)
-		}
-	}
+	// Keep deletion records during compaction so a stale writer cannot restore
+	// an older copy after the manifest containing its deletion is compacted.
 }
 
 func (m *committedManifestManager) compact(ctx context.Context) error {

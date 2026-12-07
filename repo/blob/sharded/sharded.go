@@ -31,6 +31,12 @@ type Impl interface {
 	ReadDir(ctx context.Context, path string) ([]os.FileInfo, error)
 }
 
+// filteringDirReader can skip metadata reads for files the listing would discard.
+// Implementations must still return all directories so the walker can visit matching shards.
+type filteringDirReader interface {
+	ReadDirFiltered(ctx context.Context, path string, includeFile func(name string) bool) ([]os.FileInfo, error)
+}
+
 // Storage provides common implementation of sharded storage.
 type Storage struct {
 	Impl Impl
@@ -69,24 +75,23 @@ func (s *Storage) makeFileName(blobID blob.ID) string {
 
 // ListBlobs implements blob.Storage.
 func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(blob.Metadata) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	pw := parallelwork.NewQueue()
+	keep := blob.ListFilterFromContext(ctx)
 
 	// channel to which pw will write blob.Metadata, some buf
 	result := make(chan blob.Metadata, 128) //nolint:mnd
 
-	finished := make(chan struct{})
-	defer close(finished)
-
 	var walkDir func(string, string) error
 
 	walkDir = func(directory, currentPrefix string) error {
-		select {
-		case <-finished: // already finished
-			return nil
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		entries, err := s.Impl.ReadDir(ctx, directory)
+		entries, err := s.readDir(ctx, directory, currentPrefix, prefix, keep)
 		if err != nil {
 			return errors.Wrap(err, "error reading directory")
 		}
@@ -129,7 +134,8 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 				Length:    e.Size(),
 				Timestamp: e.ModTime(),
 			}:
-			case <-finished:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 
@@ -157,12 +163,31 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 	// invoke the callback on the current goroutine until it fails
 	for bm := range result {
 		if err := callback(bm); err != nil {
+			// The caller may release resources used by the list filter on return.
+			cancel()
+			_ = eg.Wait()
+
 			return err
 		}
 	}
 
 	//nolint:wrapcheck
 	return eg.Wait()
+}
+
+func (s *Storage) readDir(ctx context.Context, directory, currentPrefix string, prefix blob.ID, keep func(blob.ID) bool) ([]os.FileInfo, error) {
+	reader, ok := s.Impl.(filteringDirReader)
+	if !ok {
+		//nolint:wrapcheck
+		return s.Impl.ReadDir(ctx, directory)
+	}
+
+	//nolint:wrapcheck
+	return reader.ReadDirFiltered(ctx, directory, func(name string) bool {
+		id, ok := s.getBlobIDFromFileName(currentPrefix + name)
+
+		return ok && strings.HasPrefix(string(id), string(prefix)) && (keep == nil || keep(id))
+	})
 }
 
 // GetMetadata implements blob.Storage.

@@ -273,9 +273,12 @@ func (bm *WriteManager) IterateUnreferencedPacks(ctx context.Context, blobPrefix
 
 	var unusedCount atomic.Int32
 
-	if err := blob.IterateAllPrefixesInParallel(ctx, parallelism, bm.st, prefixes,
+	isUnused := func(id blob.ID) bool { return !usedPacks.Contains([]byte(id)) }
+
+	// the filter lets storage skip metadata reads for used packs, the callback still checks.
+	if err := blob.IterateAllPrefixesInParallel(blob.WithListFilter(ctx, isUnused), parallelism, bm.st, prefixes,
 		func(bm blob.Metadata) error {
-			if usedPacks.Contains([]byte(bm.BlobID)) {
+			if !isUnused(bm.BlobID) {
 				return nil
 			}
 

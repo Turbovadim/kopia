@@ -31,6 +31,10 @@ const (
 
 	fsDefaultFileMode os.FileMode = 0o600
 	fsDefaultDirMode  os.FileMode = 0o700
+
+	// defaultListParallelism hides directory read latency on network filesystems.
+	// Kept moderate because callers such as maintenance already list several prefixes concurrently.
+	defaultListParallelism = 8
 )
 
 type fsStorage struct {
@@ -290,6 +294,12 @@ func (fs *fsImpl) DeleteBlobInPath(ctx context.Context, dirPath, path string) er
 }
 
 func (fs *fsImpl) ReadDir(ctx context.Context, dirname string) ([]os.FileInfo, error) {
+	return fs.ReadDirFiltered(ctx, dirname, nil)
+}
+
+// ReadDirFiltered returns all directories and the files accepted by includeFile (all files when nil).
+// Metadata is only read for returned files, since each read is a round trip on network filesystems.
+func (fs *fsImpl) ReadDirFiltered(ctx context.Context, dirname string, includeFile func(name string) bool) ([]os.FileInfo, error) {
 	entries, err := retry.WithExponentialBackoff(ctx, "ReadDir:"+dirname, func() ([]os.DirEntry, error) {
 		v, err := fs.osi.ReadDir(dirname)
 		//nolint:wrapcheck
@@ -302,6 +312,19 @@ func (fs *fsImpl) ReadDir(ctx context.Context, dirname string) ([]os.FileInfo, e
 	fileInfos := make([]os.FileInfo, 0, len(entries))
 
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		if e.IsDir() {
+			fileInfos = append(fileInfos, dirEntryInfo{e})
+			continue
+		}
+
+		if includeFile != nil && !includeFile(e.Name()) {
+			continue
+		}
+
 		fi, err := e.Info()
 
 		if fs.osi.IsNotExist(err) {
@@ -319,6 +342,15 @@ func (fs *fsImpl) ReadDir(ctx context.Context, dirname string) ([]os.FileInfo, e
 
 	return fileInfos, nil
 }
+
+// dirEntryInfo exposes a directory entry as os.FileInfo without a stat call.
+// Sharded listing only uses the name and type of directories.
+type dirEntryInfo struct{ os.DirEntry }
+
+func (d dirEntryInfo) Size() int64        { return 0 }
+func (d dirEntryInfo) Mode() os.FileMode  { return d.Type() }
+func (d dirEntryInfo) ModTime() time.Time { return time.Time{} }
+func (d dirEntryInfo) Sys() any           { return nil }
 
 // TouchBlob updates file modification time to current time if it's sufficiently old.
 func (fs *fsStorage) TouchBlob(ctx context.Context, blobID blob.ID, threshold time.Duration) (time.Time, error) {
@@ -388,8 +420,13 @@ func New(ctx context.Context, opts *Options, isCreate bool) (blob.Storage, error
 		return nil, errors.Wrap(err, "cannot access storage path")
 	}
 
+	shardedOpts := opts.Options
+	if shardedOpts.ListParallelism == 0 {
+		shardedOpts.ListParallelism = defaultListParallelism
+	}
+
 	return &fsStorage{
-		Storage: sharded.New(&fsImpl{*opts, osi}, opts.Path, opts.Options, isCreate),
+		Storage: sharded.New(&fsImpl{*opts, osi}, opts.Path, shardedOpts, isCreate),
 	}, nil
 }
 

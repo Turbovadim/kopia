@@ -150,7 +150,7 @@ func findEntriesMatchingLabels(m map[ID]*manifestEntry, labels map[string]string
 	matches := map[ID]*manifestEntry{}
 
 	for id, e := range m {
-		if matchesLabels(e.Labels, labels) {
+		if !e.Deleted && matchesLabels(e.Labels, labels) {
 			matches[id] = e
 		}
 	}

@@ -578,13 +578,12 @@ func TestFileStorage_ListBlobs_SkipsUnrelatedMetadata(t *testing.T) {
 
 	ctx := testlogging.Context(t)
 	st, err := New(ctx, &Options{
-		Path: testutil.TempDirectory(t),
-		Options: sharded.Options{
-			DirectoryShards: []int{1, 2},
-		},
+		Path:                testutil.TempDirectory(t),
+		DirectoryShards:     []int{1, 2},
 		osInterfaceOverride: failUnrelatedBlobMetadata{newMockOS()},
 	}, true)
 	require.NoError(t, err)
+
 	defer st.Close(ctx)
 
 	for _, id := range []blob.ID{"xn104_old-unrelated-blob", "xn105_current-test-blob"} {
@@ -599,6 +598,68 @@ func TestFileStorage_ListBlobs_SkipsUnrelatedMetadata(t *testing.T) {
 
 	_, err = blob.ListAllBlobs(ctx, st, "xn104_")
 	require.ErrorIs(t, err, errNonRetriable)
+}
+
+func TestFileStorage_ListBlobs_SkipsMetadataRejectedByListFilter(t *testing.T) {
+	t.Parallel()
+
+	ctx := testlogging.Context(t)
+	st, err := New(ctx, &Options{
+		Path:                testutil.TempDirectory(t),
+		osInterfaceOverride: failUnrelatedBlobMetadata{newMockOS()},
+	}, true)
+	require.NoError(t, err)
+
+	defer st.Close(ctx)
+
+	for _, id := range []blob.ID{"xn104_old-unrelated-blob", "xn104_current-test-blob"} {
+		require.NoError(t, st.PutBlob(ctx, id, gather.FromSlice([]byte("data")), blob.PutOptions{}))
+	}
+
+	_, err = blob.ListAllBlobs(ctx, st, "xn104_")
+	require.ErrorIs(t, err, errNonRetriable)
+
+	skipOld := func(id blob.ID) bool { return id != "xn104_old-unrelated-blob" }
+
+	got, err := blob.ListAllBlobs(blob.WithListFilter(ctx, skipOld), st, "xn104_")
+	require.NoError(t, err)
+	require.Equal(t, []blob.ID{"xn104_current-test-blob"}, blob.IDsFromMetadata(got))
+}
+
+type failDirectoryMetadata struct{ osInterface }
+
+func (o failDirectoryMetadata) ReadDir(dirname string) ([]os.DirEntry, error) {
+	entries, err := o.osInterface.ReadDir(dirname)
+	for i, entry := range entries {
+		if entry.IsDir() {
+			entries[i] = &mockDirEntryInfoError{entry, errNonRetriable}
+		}
+	}
+
+	return entries, err
+}
+
+func TestFileStorage_ListBlobs_SkipsDirectoryMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctx := testlogging.Context(t)
+	st, err := New(ctx, &Options{
+		Path:                testutil.TempDirectory(t),
+		DirectoryShards:     []int{1, 2},
+		osInterfaceOverride: failDirectoryMetadata{newMockOS()},
+	}, true)
+	require.NoError(t, err)
+
+	defer st.Close(ctx)
+
+	ids := []blob.ID{"pab_sharded-blob-number-one", "pcd_sharded-blob-number-two"}
+	for _, id := range ids {
+		require.NoError(t, st.PutBlob(ctx, id, gather.FromSlice([]byte("data")), blob.PutOptions{}))
+	}
+
+	got, err := blob.ListAllBlobs(ctx, st, "")
+	require.NoError(t, err)
+	require.ElementsMatch(t, ids, blob.IDsFromMetadata(got))
 }
 
 func TestFileStorage_TouchBlob_ErrorHandling(t *testing.T) {

@@ -91,7 +91,8 @@ func (s *listCacheStorage) ListBlobs(ctx context.Context, prefix blob.ID, cb fun
 
 	cached := s.readBlobsFromCache(ctx, prefix)
 	if cached == nil {
-		all, err := blob.ListAllBlobs(ctx, s.Storage, prefix)
+		// the cached list is served to all callers, so it must not be narrowed by this caller's list filter.
+		all, err := blob.ListAllBlobs(blob.WithListFilter(ctx, nil), s.Storage, prefix)
 		if err != nil {
 			//nolint:wrapcheck
 			return err

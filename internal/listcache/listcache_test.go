@@ -1,6 +1,7 @@
 package listcache
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -92,4 +93,40 @@ func TestListCache(t *testing.T) {
 	require.ErrorIs(t, lc.ListBlobs(ctx, "n", func(m blob.Metadata) error {
 		return errFake
 	}), errFake)
+}
+
+type filterHonoringStorage struct{ blob.Storage }
+
+func (s filterHonoringStorage) ListBlobs(ctx context.Context, prefix blob.ID, cb func(blob.Metadata) error) error {
+	keep := blob.ListFilterFromContext(ctx)
+
+	//nolint:wrapcheck
+	return s.Storage.ListBlobs(ctx, prefix, func(bm blob.Metadata) error {
+		if keep != nil && !keep(bm.BlobID) {
+			return nil
+		}
+
+		return cb(bm)
+	})
+}
+
+func TestListCache_DoesNotCacheFilteredList(t *testing.T) {
+	t.Parallel()
+
+	ctx := testlogging.Context(t)
+	realStorage := blobtesting.NewMapStorage(blobtesting.DataMap{}, nil, nil)
+	cachest := blobtesting.NewMapStorage(blobtesting.DataMap{}, nil, nil)
+
+	for _, id := range []blob.ID{"n1", "n2"} {
+		require.NoError(t, realStorage.PutBlob(ctx, id, gather.FromSlice([]byte{1, 2, 3}), blob.PutOptions{}))
+	}
+
+	lc := NewWrapper(filterHonoringStorage{realStorage}, cachest, []blob.ID{"n"}, []byte("hmac-secret"), time.Minute)
+
+	onlyN1 := blob.WithListFilter(ctx, func(id blob.ID) bool { return id == "n1" })
+
+	_, err := blob.ListAllBlobs(onlyN1, lc, "n")
+	require.NoError(t, err)
+
+	blobtesting.AssertListResultsIDs(ctx, t, lc, "n", "n1", "n2")
 }

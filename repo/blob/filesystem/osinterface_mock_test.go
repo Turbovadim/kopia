@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pkg/errors"
+
+	"github.com/kopia/kopia/repo/blob/sharded"
 )
 
 var errNonRetriable = errors.New("some non-retriable error")
@@ -206,4 +208,16 @@ type mockDirEntryInfoError struct {
 
 func (e mockDirEntryInfoError) Info() (fs.FileInfo, error) {
 	return nil, e.err
+}
+
+func (e mockDirEntryInfoError) Name() string {
+	if e.DirEntry == nil {
+		return "injected-blob" + sharded.CompleteBlobSuffix
+	}
+
+	return e.DirEntry.Name()
+}
+
+func (e mockDirEntryInfoError) IsDir() bool {
+	return e.DirEntry != nil && e.DirEntry.IsDir()
 }

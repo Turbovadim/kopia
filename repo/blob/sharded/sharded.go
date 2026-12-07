@@ -31,10 +31,10 @@ type Impl interface {
 	ReadDir(ctx context.Context, path string) ([]os.FileInfo, error)
 }
 
-// prefixDirReader can skip metadata reads for files outside the requested prefix.
-// Implementations must still return directories so the walker can visit matching shards.
-type prefixDirReader interface {
-	ReadDirWithPrefix(ctx context.Context, path, filePrefix string) ([]os.FileInfo, error)
+// filteringDirReader can skip metadata reads for files the listing would discard.
+// Implementations must still return all directories so the walker can visit matching shards.
+type filteringDirReader interface {
+	ReadDirFiltered(ctx context.Context, path string, includeFile func(name string) bool) ([]os.FileInfo, error)
 }
 
 // Storage provides common implementation of sharded storage.
@@ -76,6 +76,7 @@ func (s *Storage) makeFileName(blobID blob.ID) string {
 // ListBlobs implements blob.Storage.
 func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(blob.Metadata) error) error {
 	pw := parallelwork.NewQueue()
+	keep := blob.ListFilterFromContext(ctx)
 
 	// channel to which pw will write blob.Metadata, some buf
 	result := make(chan blob.Metadata, 128) //nolint:mnd
@@ -92,7 +93,7 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 		default:
 		}
 
-		entries, err := s.readDir(ctx, directory, currentPrefix, string(prefix))
+		entries, err := s.readDir(ctx, directory, currentPrefix, prefix, keep)
 		if err != nil {
 			return errors.Wrap(err, "error reading directory")
 		}
@@ -171,13 +172,19 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 	return eg.Wait()
 }
 
-func (s *Storage) readDir(ctx context.Context, directory, currentPrefix, prefix string) ([]os.FileInfo, error) {
-	filePrefix, narrower := strings.CutPrefix(prefix, currentPrefix)
-	if reader, ok := s.Impl.(prefixDirReader); ok && narrower && filePrefix != "" {
-		return reader.ReadDirWithPrefix(ctx, directory, filePrefix)
+func (s *Storage) readDir(ctx context.Context, directory, currentPrefix string, prefix blob.ID, keep func(blob.ID) bool) ([]os.FileInfo, error) {
+	reader, ok := s.Impl.(filteringDirReader)
+	if !ok {
+		//nolint:wrapcheck
+		return s.Impl.ReadDir(ctx, directory)
 	}
 
-	return s.Impl.ReadDir(ctx, directory)
+	//nolint:wrapcheck
+	return reader.ReadDirFiltered(ctx, directory, func(name string) bool {
+		id, ok := s.getBlobIDFromFileName(currentPrefix + name)
+
+		return ok && strings.HasPrefix(string(id), string(prefix)) && (keep == nil || keep(id))
+	})
 }
 
 // GetMetadata implements blob.Storage.

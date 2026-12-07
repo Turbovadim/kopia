@@ -82,8 +82,18 @@ func internalRetry[T any](ctx context.Context, desc string, attempt func() (T, e
 			return v, err
 		}
 
+		if count >= 0 && i+1 >= count {
+			// no attempts left, do not sleep before giving up
+			continue
+		}
+
 		log(ctx).Debugf("got error %v when %v (#%v), sleeping for %v before retrying", err, desc, i, sleepAmount)
-		time.Sleep(sleepAmount)
+
+		select {
+		case <-ctx.Done(): // reported at the top of the loop
+		case <-time.After(sleepAmount):
+		}
+
 		sleepAmount = min(time.Duration(float64(sleepAmount)*factor), maxSleep)
 	}
 

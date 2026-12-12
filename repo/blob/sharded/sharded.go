@@ -75,22 +75,20 @@ func (s *Storage) makeFileName(blobID blob.ID) string {
 
 // ListBlobs implements blob.Storage.
 func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(blob.Metadata) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	pw := parallelwork.NewQueue()
 	keep := blob.ListFilterFromContext(ctx)
 
 	// channel to which pw will write blob.Metadata, some buf
 	result := make(chan blob.Metadata, 128) //nolint:mnd
 
-	finished := make(chan struct{})
-	defer close(finished)
-
 	var walkDir func(string, string) error
 
 	walkDir = func(directory, currentPrefix string) error {
-		select {
-		case <-finished: // already finished
-			return nil
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		entries, err := s.readDir(ctx, directory, currentPrefix, prefix, keep)
@@ -136,7 +134,8 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 				Length:    e.Size(),
 				Timestamp: e.ModTime(),
 			}:
-			case <-finished:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
 
@@ -164,6 +163,10 @@ func (s *Storage) ListBlobs(ctx context.Context, prefix blob.ID, callback func(b
 	// invoke the callback on the current goroutine until it fails
 	for bm := range result {
 		if err := callback(bm); err != nil {
+			// The caller may release resources used by the list filter on return.
+			cancel()
+			_ = eg.Wait()
+
 			return err
 		}
 	}

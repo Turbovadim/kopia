@@ -341,6 +341,10 @@ func (fs *fsImpl) ReadDirFiltered(ctx context.Context, dirname string, includeFi
 	matched := make([]os.DirEntry, 0, len(entries))
 
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		if e.IsDir() {
 			fileInfos = append(fileInfos, dirEntryInfo{e})
 			continue
